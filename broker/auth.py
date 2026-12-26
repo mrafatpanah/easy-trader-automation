@@ -1,6 +1,6 @@
+import json
 import os
 import time
-import json
 import base64
 import asyncio
 import tempfile
@@ -112,6 +112,25 @@ def _persist_env_lines(env_lines: list[str]) -> None:
     write_env_file(".env", "".join(env_lines))
 
 
+def _credentials(account_idx: int) -> tuple[str, str] | None:
+    """Login credentials for one account, or None when that account has none.
+
+    Account 1 may be configured with the suffixed pair (``_1``) or the plain
+    ``EASYTRADER_USERNAME`` / ``EASYTRADER_PASSWORD``. Every other account
+    reads only its own ``_N`` pair: falling back to account 1's values would
+    log account N in as account 1 and save that token under account N.
+    """
+    def pair(name: str) -> str | None:
+        if account_idx == 1:
+            return os.environ.get(f"{name}_1") or os.environ.get(name)
+        return os.environ.get(f"{name}_{account_idx}")
+
+    username, password = pair("EASYTRADER_USERNAME"), pair("EASYTRADER_PASSWORD")
+    if not username or not password:
+        return None
+    return username, password
+
+
 def _cookie_matches_host(domain: str, host: str) -> bool:
     """True if a cookie scoped to `domain` would be sent to `host`.
 
@@ -149,6 +168,64 @@ def save_cookie_to_env(cookie_str, account_idx=1):
         env_lines.append(f"{key_name}={val}\n")
     _persist_env_lines(env_lines)
     os.environ[key_name] = cookie_str
+
+# Per-step limits for the automated (headless) login, in milliseconds. Kept
+# in one place, with the unit in the name, so a timeout message can name the
+# exact number it waited for and no caller can pass the value to a sleep()
+# that expects seconds.
+HEADLESS_TIMEOUTS_MS = {
+    "page_load": 30_000,
+    "login_form": 10_000,
+    "login_redirect": 30_000,
+    "redirect_settle": 15_000,
+    "token_capture": 15_000,
+}
+TOKEN_POLL_INTERVAL_S = 0.25
+INTERACTIVE_LOGIN_WAIT = 180  # seconds a human gets to finish the login form
+
+
+def _report_login_failure(
+    account_idx: int,
+    reason: str,
+    step: str,
+    limit_ms: float,
+    started: float,
+    reached: str,
+    *,
+    detail: str = "",
+) -> None:
+    """Say exactly where a login stopped and how long it waited.
+
+    reason=timeout for an expired Playwright wait, reason=captcha /
+    no_credentials / form_missing when the flow ended early by itself.
+    One machine-greppable line per attempt, on stdout.
+    """
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    suffix = f" detail={detail}" if detail else ""
+    print(
+        f"[{account_idx}] Login {reason}: step={step} limit_ms={limit_ms:.0f} "
+        f"elapsed_ms={elapsed_ms:.0f} reached={reached}{suffix}"
+    )
+
+
+def _persist_ls_cookies(cookies, account_idx: int) -> None:
+    """Save only the cookies the Lightstreamer host would actually receive.
+
+    Host-only cookies for d.easytrader.ir or other subdomains must not be
+    replayed to ls.easytrader.ir (FEED-7). `cookies` is the raw list from
+    ``context.cookies()``, read before the context is closed.
+    """
+    ls_cookies = [
+        c for c in cookies or []
+        if _cookie_matches_host(c.get("domain", ""), "ls.easytrader.ir")
+    ]
+    if not ls_cookies:
+        return
+
+    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in ls_cookies)
+    save_cookie_to_env(cookie_str, account_idx)
+    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
+
 
 async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
     """Launches Playwright headed browser to intercept the token from EasyTrader."""
@@ -196,13 +273,15 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
         print("Waiting for token interception...")
         print("==================================================================")
 
-        max_wait_seconds = 180  # 3 minutes timeout for user to log in
-        start_time = time.time()
-        
-        while not token and (time.time() - start_time) < max_wait_seconds:
+        max_wait_seconds = INTERACTIVE_LOGIN_WAIT
+        wait_started = time.monotonic()
+        window_closed = False
+
+        while not token and (time.monotonic() - wait_started) < max_wait_seconds:
             # Check if user closed the browser window manually
             if len(context.pages) == 0:
                 print("Browser window was closed by the user.")
+                window_closed = True
                 break
             await asyncio.sleep(0.5)
 
@@ -213,33 +292,212 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
             pass
 
         await context.close()
-        
+
         if token:
             print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
             save_token_to_env(token, account_idx)
             if cookies:
-                # Only persist cookies that the Lightstreamer host would
-                # actually receive. Host-only cookies for d.easytrader.ir or
-                # other subdomains must not be replayed to ls.easytrader.ir.
-                ls_host = "ls.easytrader.ir"
-                et_cookies = [
-                    c for c in cookies
-                    if _cookie_matches_host(c.get("domain", ""), ls_host)
-                ]
-                if et_cookies:
-                    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
-                    save_cookie_to_env(cookie_str, account_idx)
-                    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
+                _persist_ls_cookies(cookies, account_idx)
             return token
         else:
-            print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
+            _report_login_failure(
+                account_idx, "reason=timeout", "interactive_login",
+                INTERACTIVE_LOGIN_WAIT * 1000.0, wait_started,
+                "window_closed" if window_closed else "waiting_for_login",
+            )
             return None
+
+async def get_token_via_headless_browser(
+    account_idx: int, username: str, password: str, min_valid_seconds: int = 300,
+) -> str | None:
+    """Automated Playwright login — fills credentials, captures token, closes.
+
+    Runs Chromium in headless mode (no visible window), navigates to the
+    EasyTrader portal, fills the login form with ``username`` / ``password``
+    (resolved per account by the caller), and intercepts the bearer token
+    from the first API call the SPA makes after a successful login.
+
+    Returns the ``Bearer eyJ...`` token string only when it is valid for at
+    least ``min_valid_seconds``, or ``None`` if the login could not be
+    completed (CAPTCHA, wrong page, network error, etc.).
+    The caller should persist with ``save_token_to_env()``.
+    """
+    from playwright.async_api import async_playwright, TimeoutError as PwTimeout
+
+    started = time.monotonic()
+    if not username or not password:
+        _report_login_failure(
+            account_idx, "reason=no_credentials", "credentials", 0, started, "start",
+        )
+        return None
+
+    token = None
+    reached = "start"
+    print(f"[{account_idx}] Attempting headless browser login...")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        reached = "launched"
+        cookies = []
+        try:
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 800},
+            )
+            page = await context.new_page()
+
+            async def _capture_token(request):
+                nonlocal token
+                try:
+                    if "api-mts.orbis.easytrader.ir" in request.url and not token:
+                        auth = request.headers.get("authorization")
+                        if auth and auth.lower().startswith("bearer "):
+                            # Same horizon rule as the interactive capture: a
+                            # token that dies before the run ends is not usable.
+                            if is_token_valid(auth, buffer_seconds=min_valid_seconds):
+                                token = auth
+                except Exception:
+                    pass
+
+            page.on("request", lambda req: asyncio.create_task(_capture_token(req)))
+
+            step_started = time.monotonic()
+            try:
+                await page.goto(
+                    "https://d.easytrader.ir/",
+                    wait_until="networkidle",
+                    timeout=HEADLESS_TIMEOUTS_MS["page_load"],
+                )
+            except PwTimeout:
+                _report_login_failure(
+                    account_idx, "reason=timeout", "page_load",
+                    HEADLESS_TIMEOUTS_MS["page_load"], step_started, reached,
+                )
+                return None
+            except Exception as exc:
+                _report_login_failure(
+                    account_idx, "reason=navigation_error", "page_load",
+                    HEADLESS_TIMEOUTS_MS["page_load"], step_started, reached, detail=str(exc),
+                )
+                return None
+            reached = "portal_loaded"
+
+            # A token captured while the portal loaded needs no form filling.
+            if not token:
+                step_started = time.monotonic()
+                for selector in ("#user-name", "#password"):
+                    try:
+                        await page.wait_for_selector(
+                            selector, timeout=HEADLESS_TIMEOUTS_MS["login_form"],
+                        )
+                    except PwTimeout:
+                        _report_login_failure(
+                            account_idx, "reason=timeout", "login_form",
+                            HEADLESS_TIMEOUTS_MS["login_form"], step_started, reached,
+                            detail=f"selector={selector}",
+                        )
+                        return None
+                reached = "form_found"
+
+                # Detect CAPTCHA — cannot automate
+                captcha = await page.query_selector('input[name="Captcha"]')
+                if captcha:
+                    _report_login_failure(
+                        account_idx, "reason=captcha", "captcha", 0, step_started, reached,
+                    )
+                    return None
+
+                await page.fill("#user-name", username)
+                await page.fill("#password", password)
+                reached = "form_filled"
+
+                step_started = time.monotonic()
+                try:
+                    await page.click('button[type="submit"]')
+                    # Wait for redirect back to d.easytrader.ir
+                    await page.wait_for_url(
+                        "https://d.easytrader.ir/**",
+                        timeout=HEADLESS_TIMEOUTS_MS["login_redirect"],
+                    )
+                except PwTimeout:
+                    _report_login_failure(
+                        account_idx, "reason=timeout", "login_redirect",
+                        HEADLESS_TIMEOUTS_MS["login_redirect"], step_started, reached,
+                    )
+                    return None
+                except Exception as exc:
+                    _report_login_failure(
+                        account_idx, "reason=login_error", "login_redirect",
+                        HEADLESS_TIMEOUTS_MS["login_redirect"], step_started, reached,
+                        detail=str(exc),
+                    )
+                    return None
+                reached = "redirected"
+
+                # A SPA that keeps polling or holds a WebSocket open may never
+                # reach networkidle. If the token already arrived during the
+                # redirect there is nothing to settle for, so don't wait.
+                if not token:
+                    step_started = time.monotonic()
+                    try:
+                        await page.wait_for_load_state(
+                            "networkidle", timeout=HEADLESS_TIMEOUTS_MS["redirect_settle"],
+                        )
+                    except PwTimeout:
+                        # The token may have arrived while settling.
+                        if not token:
+                            _report_login_failure(
+                                account_idx, "reason=timeout", "redirect_settle",
+                                HEADLESS_TIMEOUTS_MS["redirect_settle"], step_started, reached,
+                            )
+                            return None
+
+                # Give the SPA time to fire API calls. The budget is in
+                # milliseconds; poll against a monotonic deadline so the loop
+                # waits 15s, never one iteration per millisecond.
+                step_started = time.monotonic()
+                deadline = step_started + HEADLESS_TIMEOUTS_MS["token_capture"] / 1000.0
+                while not token and time.monotonic() < deadline:
+                    await asyncio.sleep(TOKEN_POLL_INTERVAL_S)
+
+            # Read the session cookies before the context goes away: Queue Watch
+            # needs EASYTRADER_LS_COOKIE_<n> for the Lightstreamer feed.
+            try:
+                cookies = await context.cookies()
+            except Exception:
+                pass
+        except Exception as exc:
+            # A changed or disabled control (fill, query_selector, load state)
+            # is not a Playwright timeout: report it and fall back to the
+            # interactive login instead of aborting the run.
+            _report_login_failure(
+                account_idx, "reason=unexpected_error", "unknown", 0,
+                started, reached, detail=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        finally:
+            await browser.close()
+
+    if token:
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        reached = "token_captured"
+        print(
+            f"[{account_idx}] Headless browser: result=ok step=done "
+            f"elapsed_ms={elapsed_ms:.0f} reached={reached}"
+        )
+        _persist_ls_cookies(cookies, account_idx)
+    else:
+        _report_login_failure(
+            account_idx, "reason=timeout", "token_capture",
+            HEADLESS_TIMEOUTS_MS["token_capture"], step_started, reached,
+        )
+    return token
 
 async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
     Checks the existing token. If it is still valid for at least
-    `min_valid_seconds` more seconds, returns it. Otherwise, launches the
-    browser to authenticate and returns the new token.
+    ``min_valid_seconds`` more seconds, returns it. Otherwise tries the
+    headless browser login first (auto-fills credentials), and finally
+    falls back to the interactive Playwright browser login.
 
     Callers that will use the token later (the trading run) pass the time
     until the run ends here, so a token that would expire mid-run is
@@ -247,17 +505,41 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
     load_env()
     key_name = f"EASYTRADER_BEARER_TOKEN_{account_idx}"
-    
+
     # Fallback to EASYTRADER_BEARER_TOKEN if EASYTRADER_BEARER_TOKEN_1 is not set
     token = os.environ.get(key_name)
     if not token and account_idx == 1:
         token = os.environ.get("EASYTRADER_BEARER_TOKEN")
-        
+
     if token and is_token_valid(token, buffer_seconds=min_valid_seconds):
         print(f"[{account_idx}] Found active and valid Bearer token in environment/.env. Skipping login.")
         return token
 
-    print(f"[{account_idx}] Token is missing, or expires within {min_valid_seconds:.0f}s. Initializing browser login...")
+    print(f"[{account_idx}] Token is missing, or expires within {min_valid_seconds:.0f}s. "
+          "Need to obtain a fresh one.")
+
+    # ── Try headless browser (auto-fill credentials) ──────────────────
+    # get_valid_token() resolves credentials per account; an account without
+    # its own pair skips this step instead of borrowing account 1's login.
+    credentials = _credentials(account_idx)
+    if credentials:
+        try:
+            token = await get_token_via_headless_browser(
+                account_idx, *credentials, min_valid_seconds=min_valid_seconds,
+            )
+        except Exception as exc:
+            # get_token_via_headless_browser reports its own failures and
+            # returns None; anything escaping it (a missing browser binary,
+            # a Playwright import error) must still fall back, not abort.
+            print(f"[{account_idx}] Headless login error ({exc}); falling back to interactive login.")
+            token = None
+        if token and is_token_valid(token, buffer_seconds=min_valid_seconds):
+            save_token_to_env(token, account_idx)
+            print(f"[{account_idx}] Saved new token from headless browser login.")
+            return token
+        print(f"[{account_idx}] Headless browser failed — falling back to interactive login.")
+
+    # ── Fallback: interactive browser login ───────────────────────────
     return await get_token_via_browser(account_idx, min_valid_seconds)
 
 if __name__ == "__main__":
